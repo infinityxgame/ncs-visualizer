@@ -1,0 +1,92 @@
+name: Build and publish Neutralino release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Windows x64 release
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Read and validate version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+(\.\d+)?$') {
+            throw "VERSION must contain a value such as 1.0 or 1.0.1. Found: $version"
+          }
+
+          $tagVersion = "${{ github.ref_name }}" -replace '^v', ''
+          $normalizedVersion = if ($version -match '^\d+\.\d+$') { "$version.0" } else { $version }
+
+          if ($tagVersion -ne $normalizedVersion) {
+            throw "Tag v$tagVersion does not match VERSION ($version). Update VERSION or create the matching tag."
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag_version=$tagVersion" >> $env:GITHUB_OUTPUT
+
+      - name: Install Neutralino CLI
+        run: npm install --global @neutralinojs/neu
+
+      - name: Sync Neutralino application version
+        shell: pwsh
+        run: |
+          $configPath = "neutralino/neutralino.config.json"
+          $config = Get-Content $configPath -Raw | ConvertFrom-Json
+          $config.version = "${{ steps.version.outputs.tag_version }}"
+          $config | ConvertTo-Json -Depth 100 | Set-Content $configPath -Encoding utf8
+
+      - name: Build Neutralino for Windows
+        working-directory: neutralino
+        run: neu build
+
+      - name: Package release ZIP
+        shell: pwsh
+        run: |
+          $dist = "neutralino/dist"
+          $exe = Get-ChildItem $dist -Recurse -File -Filter "*win_x64.exe" | Select-Object -First 1
+          $resources = Get-ChildItem $dist -Recurse -File -Filter "resources.neu" | Select-Object -First 1
+
+          if (-not $exe) {
+            throw "Windows x64 executable was not found in $dist"
+          }
+          if (-not $resources) {
+            throw "resources.neu was not found in $dist"
+          }
+
+          $packageDir = "release-package"
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          Copy-Item $exe.FullName (Join-Path $packageDir "NCSVisualizer.exe")
+          Copy-Item $resources.FullName (Join-Path $packageDir "NCSVisualizer.neu")
+
+          $zipName = "NCSVisualizer_${{ steps.version.outputs.version }}.zip"
+          Compress-Archive -Path "$packageDir/*" -DestinationPath $zipName -Force
+
+          if (-not (Test-Path $zipName)) {
+            throw "Release ZIP was not created"
+          }
+          "asset_path=$zipName" >> $env:GITHUB_OUTPUT
+        id: package
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: NCS Visualizer v${{ steps.version.outputs.tag_version }}
+          generate_release_notes: true
+          files: NCSVisualizer_${{ steps.version.outputs.version }}.zip
