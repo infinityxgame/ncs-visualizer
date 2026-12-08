@@ -1,0 +1,176 @@
+name: Manual cross-platform release
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to build"
+        required: true
+        type: string
+      operating_system:
+        description: "Platform packages to publish"
+        required: true
+        type: choice
+        options:
+          - all
+          - windows
+          - linux
+          - macos
+        default: all
+      version:
+        description: "Release version (leave empty to use VERSION from the selected branch)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Neutralino packages
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out selected branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve and validate release version
+        id: release
+        shell: bash
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          VERSION="${VERSION_INPUT//[[:space:]]/}"
+          if [ -z "$VERSION" ]; then
+            if [ ! -f VERSION ]; then
+              echo "::error::VERSION file was not found in branch ${{ inputs.branch }}."
+              exit 1
+            fi
+            VERSION="$(tr -d '[:space:]' < VERSION)"
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid version '$VERSION'. Use a value such as 1.0, 1.1 or 1.1.2."
+            exit 1
+          fi
+
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            TAG_VERSION="${VERSION}.0"
+          else
+            TAG_VERSION="$VERSION"
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag_version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$TAG_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install Neutralino CLI
+        run: npm install --global @neutralinojs/neu
+
+      - name: Set Neutralino application version
+        working-directory: neutralino
+        env:
+          APP_VERSION: ${{ steps.release.outputs.tag_version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = "neutralino.config.json";
+            const config = JSON.parse(fs.readFileSync(file, "utf8"));
+            config.version = process.env.APP_VERSION;
+            fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
+          '
+
+      - name: Build all supported platform binaries
+        working-directory: neutralino
+        run: neu build
+
+      - name: Package selected platforms
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          PLATFORM: ${{ inputs.operating_system }}
+        run: |
+          set -euo pipefail
+
+          DIST="neutralino/dist"
+          if [ ! -d "$DIST" ]; then
+            echo "::error::Neutralino build output was not found: $DIST"
+            exit 1
+          fi
+
+          RESOURCES="$(find "$DIST" -type f -name 'resources.neu' -print -quit)"
+          if [ -z "$RESOURCES" ]; then
+            echo "::error::resources.neu was not generated."
+            exit 1
+          fi
+
+          mkdir -p release
+          package_platform() {
+            local platform="$1"
+            local pattern="$2"
+            local extension="$3"
+            local binary
+
+            binary="$(find "$DIST" -type f -name "$pattern" -print -quit)"
+            if [ -z "$binary" ]; then
+              echo "::error::Could not find the $platform executable (pattern: $pattern)."
+              exit 1
+            fi
+
+            local staging="package-$platform"
+            mkdir -p "$staging"
+            cp "$binary" "$staging/NCSVisualizer$extension"
+            cp "$RESOURCES" "$staging/resources.neu"
+
+            if [ "$platform" = "linux" ] || [ "$platform" = "macos" ]; then
+              chmod +x "$staging/NCSVisualizer$extension"
+            fi
+
+            local archive="release/NCSVisualizer_${VERSION}_${platform^}.zip"
+            (cd "$staging" && zip -q -j "../$archive" ./*)
+            echo "Created $archive"
+          }
+
+          case "$PLATFORM" in
+            all|windows)
+              package_platform windows '*-win_x64.exe' '.exe'
+              ;;
+          esac
+
+          case "$PLATFORM" in
+            all|linux)
+              package_platform linux '*-linux_x64' ''
+              ;;
+          esac
+
+          case "$PLATFORM" in
+            all|macos)
+              package_platform macos '*-mac_universal' ''
+              ;;
+          esac
+
+          if ! compgen -G "release/*.zip" > /dev/null; then
+            echo "::error::No platform packages were generated."
+            exit 1
+          fi
+
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          target_commitish: ${{ inputs.branch }}
+          name: NCS Visualizer v${{ steps.release.outputs.tag_version }}
+          generate_release_notes: true
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: release/*.zip
