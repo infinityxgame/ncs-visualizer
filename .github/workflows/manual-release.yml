@@ -1,4 +1,4 @@
-name: Manual cross-platform release
+name: Manual cross-platform build
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       operating_system:
-        description: "Platform packages to publish"
+        description: "Platform packages to build"
         required: true
         type: choice
         options:
@@ -18,15 +18,15 @@ on:
           - macos
         default: all
       version:
-        description: "Release version (leave empty to use VERSION from the selected branch)"
+        description: "Build version (leave empty to use VERSION from the selected branch)"
         required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
+  build-and-package:
     name: Build Neutralino packages
     runs-on: ubuntu-latest
 
@@ -42,7 +42,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Resolve and validate release version
+      - name: Resolve and validate build version
         id: release
         shell: bash
         env:
@@ -164,13 +164,10 @@ jobs:
 
           ls -lh release/
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload downloadable build artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.release.outputs.tag }}
-          target_commitish: ${{ inputs.branch }}
-          name: NCS Visualizer v${{ steps.release.outputs.tag_version }}
-          generate_release_notes: true
-          make_latest: true
-          fail_on_unmatched_files: true
-          files: release/*.zip
+          name: NCSVisualizer_${{ steps.release.outputs.version }}_${{ github.run_number }}
+          path: release/*.zip
+          if-no-files-found: error
+          retention-days: 30
